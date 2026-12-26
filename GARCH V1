@@ -1,0 +1,141 @@
+//@version=6
+// ES Futures GARCH(1,1) Trade / No-Trade Day Filter
+// Calibrated for: ES1! | Persistence (a+b): 0.960 | Includes Next-Session Prep Forecast
+indicator(title="ES GARCH(1,1) Trade Day Filter", shorttitle="ES GARCH(1,1)", overlay=true, precision=2)
+
+// ─── 1. GARCH(1,1) Volatility Model ───────────────────────────────────────────
+grpGarch = "GARCH(1,1) Parameters"
+garchTf = input.timeframe("D", "GARCH Calculation Timeframe ('D' for Daily Filter on 5m/15m ES)", group=grpGarch)
+returnType = input.string("Log Returns", "Return Formula", options=["Log Returns", "Simple Returns"], group=grpGarch)
+useVarTarget = input.bool(true, "Use Variance Targeting (Auto Omega)", group=grpGarch)
+targetLrVolPct = input.float(14.5, "Long-Run Target Annual Vol (%)", minval=4.0, maxval=120.0, step=0.5, group=grpGarch)
+manualOmega = input.float(0.000003337, "Manual Omega (when targeting off)", step=0.000001, group=grpGarch)
+alpha = input.float(0.085, "Alpha (ARCH Shock Weight)", minval=0.005, maxval=0.45, step=0.005, group=grpGarch)
+beta = input.float(0.875, "Beta (GARCH Persistence)", minval=0.40, maxval=0.985, step=0.005, group=grpGarch)
+annFactor = input.int(252, "Annualization Factor (252 for ES Daily)", minval=1, maxval=10000, group=grpGarch)
+initLen = input.int(20, "Initial Variance Seed Bars", minval=5, maxval=100, group=grpGarch)
+
+// ─── 2. ES Trade / No-Trade Qualification Rules ───────────────────────────────
+grpFilter = "ES Trade / No-Trade Day Filter"
+minTradeVolPct = input.float(14.5, "Min GARCH Annualized Vol (%) to Trade", minval=4.0, maxval=80.0, step=0.5, group=grpFilter)
+minExpectedPts = input.float(50.0, "Min Expected 1σ ES Move (Points)", minval=5.0, maxval=250.0, step=2.5, group=grpFilter)
+requireVolExp = input.bool(false, "Require Expanding Volatility (Rising or Above Avg)", group=grpFilter)
+zLen = input.int(60, "Volatility Baseline Lookback", minval=15, maxval=250, group=grpFilter)
+requireMom = input.bool(true, "Require Directional Momentum (ADX Filter)", group=grpFilter)
+adxLen = input.int(14, "ADX Length", minval=5, maxval=50, group=grpFilter)
+minAdx = input.float(20.0, "Min ADX for Directional Trend Day", minval=10.0, maxval=50.0, step=1.0, group=grpFilter)
+biasEmaLen = input.int(20, "Directional Bias EMA Length", minval=5, maxval=100, group=grpFilter)
+
+// ─── 3. Visuals & Dashboard Position ──────────────────────────────────────────
+grpDisp = "Display & Dashboard"
+basisMode = input.string("Prior Close", "Expected Move Anchor", options=["Prior Close", "EMA Basis"], group=grpDisp)
+basisLen = input.int(20, "EMA Anchor Length", minval=2, maxval=100, group=grpDisp)
+innerMult = input.float(1.00, "Inner Expected Move (σ)", minval=0.5, maxval=4.0, step=0.25, group=grpDisp)
+outerMult = input.float(1.50, "Outer Extension Level (σ)", minval=1.0, maxval=5.0, step=0.25, group=grpDisp)
+showBgShade = input.bool(true, "Shade Qualified Trade Days", group=grpDisp)
+showDashboard = input.bool(true, "Show ES Trade Verdict Table", group=grpDisp)
+tablePosOpt = input.string("Bottom Right", "Dashboard Table Position", options=["Bottom Right", "Middle Right", "Top Right", "Bottom Left"], group=grpDisp)
+
+// ─── Core GARCH(1,1) Engine (Active Session + Next-Session Prep Forecast) ─────
+f_garch11_es() =>
+    prevC = nz(close[1], close)
+    ret = prevC > 0.0 ? (returnType == "Log Returns" ? math.log(close / prevC) : (close - prevC) / prevC) : 0.0
+    // Active session variance uses yesterday's confirmed return (ret[1]) — zero intraday repainting
+    rPrev = nz(ret[1], 0.0)
+    pSum = alpha + beta
+    targetDailyVar = math.pow(targetLrVolPct / 100.0, 2) / math.max(annFactor, 1)
+    effOmega = useVarTarget ? targetDailyVar * math.max(1.0 - pSum, 1e-5) : math.max(manualOmega, 1e-10)
+    seedVar = math.max(nz(ta.variance(ret, initLen), targetDailyVar), 1e-10)
+    var float sigma2 = na
+    if bar_index < initLen or na(sigma2)
+        sigma2 := seedVar
+    else
+        sigma2 := math.max(effOmega + alpha * rPrev * rPrev + beta * math.max(sigma2[1], 1e-10), 1e-10)
+    dailySigma = math.sqrt(sigma2)
+    annVolPct = dailySigma * math.sqrt(annFactor) * 100.0
+    expectedPts = prevC * dailySigma
+    // Next-session 1-step-ahead forecast incorporating the latest close (for weekend / after-hours prep)
+    nextSigma2 = math.max(effOmega + alpha * ret * ret + beta * sigma2, 1e-10)
+    nextDailySigma = math.sqrt(nextSigma2)
+    nextAnnVolPct = nextDailySigma * math.sqrt(annFactor) * 100.0
+    nextExpectedPts = close * nextDailySigma
+    volMean = ta.sma(annVolPct, zLen)
+    volStd = ta.stdev(annVolPct, zLen)
+    volZ = volStd > 1e-6 ? (annVolPct - volMean) / volStd : 0.0
+    volExpanding = annVolPct >= nz(annVolPct[1], annVolPct) or annVolPct > nz(volMean, annVolPct)
+    [pDi, mDi, adxVal] = ta.dmi(adxLen, adxLen)
+    biasEma = ta.ema(close, biasEmaLen)
+    biasCode = close > biasEma and pDi >= mDi ? 1 : close < biasEma and mDi > pDi ? -1 : 0
+    basisVal = basisMode == "EMA Basis" ? ta.ema(close, basisLen) : prevC
+    [annVolPct, dailySigma, expectedPts, nextAnnVolPct, nextExpectedPts, volZ, volExpanding, adxVal, biasCode, basisVal]
+
+// Pull from selected GARCH timeframe (e.g. 'D' on 5m/15m ES execution charts)
+tfToUse = garchTf == "" ? timeframe.period : garchTf
+[annVol, dailySigma, expPts, nextAnnVol, nextExpPts, volZ, volExp, adxVal, biasCode, basisVal] = request.security(syminfo.tickerid, tfToUse, f_garch11_es(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+// ─── Active Session & Next-Session Verdict Logic ──────────────────────────────
+persistence = alpha + beta
+volPasses = annVol >= minTradeVolPct and expPts >= minExpectedPts and (not requireVolExp or volExp)
+momPasses = not requireMom or adxVal >= minAdx
+isTradeDay = volPasses and momPasses
+isCautionDay = volPasses and not momPasses
+isNoTradeDay = not volPasses
+
+nextVolExp = nextAnnVol >= annVol
+nextVolPasses = nextAnnVol >= minTradeVolPct and nextExpPts >= minExpectedPts and (not requireVolExp or nextVolExp)
+isNextTrade = nextVolPasses and momPasses
+isNextCaution = nextVolPasses and not momPasses
+
+biasText = biasCode == 1 ? "LONG BIAS" : biasCode == -1 ? "SHORT BIAS" : "NEUTRAL"
+verdictText = isTradeDay ? ("TRADE · " + biasText) : isCautionDay ? "CAUTION · CHOPPY VOL" : "NO TRADE · LOW VOL"
+verdictColor = isTradeDay ? color.new(#10B981, 0) : isCautionDay ? color.new(#F59E0B, 0) : color.new(#EF4444, 0)
+nextVerdictShort = isNextTrade ? ("TRADE · " + biasText) : isNextCaution ? "CAUTION · CHOP" : "NO TRADE"
+nextVerdictColor = isNextTrade ? color.new(#10B981, 0) : isNextCaution ? color.new(#F59E0B, 0) : color.new(#EF4444, 0)
+
+// ─── GARCH(1,1) Expected ES Move Levels ───────────────────────────────────────
+upper1 = returnType == "Log Returns" ? basisVal * math.exp(innerMult * dailySigma) : basisVal * (1.0 + innerMult * dailySigma)
+lower1 = returnType == "Log Returns" ? basisVal * math.exp(-innerMult * dailySigma) : basisVal * math.max(0.01, 1.0 - innerMult * dailySigma)
+upper2 = returnType == "Log Returns" ? basisVal * math.exp(outerMult * dailySigma) : basisVal * (1.0 + outerMult * dailySigma)
+lower2 = returnType == "Log Returns" ? basisVal * math.exp(-outerMult * dailySigma) : basisVal * math.max(0.01, 1.0 - outerMult * dailySigma)
+
+bandCol = isTradeDay ? color.new(#10B981, 25) : isCautionDay ? color.new(#F59E0B, 35) : color.new(#64748B, 55)
+pBasis = plot(basisVal, "GARCH Anchor", color=color.new(#94A3B8, 45), linewidth=1, style=plot.style_stepline)
+pU1 = plot(upper1, "+1σ Expected Move", color=bandCol, linewidth=2, style=plot.style_stepline)
+pL1 = plot(lower1, "-1σ Expected Move", color=bandCol, linewidth=2, style=plot.style_stepline)
+pU2 = plot(upper2, "+Outer Extension", color=color.new(#3B82F6, 40), linewidth=1, style=plot.style_stepline)
+pL2 = plot(lower2, "-Outer Extension", color=color.new(#3B82F6, 40), linewidth=1, style=plot.style_stepline)
+
+fill(pU1, pL1, color=isTradeDay ? color.new(#10B981, 93) : color.new(#334155, 94), title="1σ Expected Range")
+fill(pU2, pU1, color=color.new(#2962FF, 92), title="Upper Extension Zone")
+fill(pL1, pL2, color=color.new(#2962FF, 92), title="Lower Extension Zone")
+
+// Subtle session shading: Green = Trade Day, Amber = Caution Chop, None = Sit Out
+bgCol = not showBgShade ? na : isTradeDay ? color.new(#10B981, 91) : isCautionDay ? color.new(#F59E0B, 93) : na
+bgcolor(bgCol, title="Trade Day Qualification Shading")
+
+// ─── ES Session Verdict Dashboard (Active + Next-Session Prep) ────────────────
+tblPos = tablePosOpt == "Bottom Right" ? position.bottom_right : tablePosOpt == "Middle Right" ? position.middle_right : tablePosOpt == "Bottom Left" ? position.bottom_left : position.top_right
+var table dash = table.new(tblPos, 2, 8, bgcolor=color.new(#0B0F17, 10), border_color=color.new(#263144, 25), border_width=1)
+if barstate.islast and showDashboard
+    table.cell(dash, 0, 0, "Active Session", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 0, verdictText, text_color=verdictColor, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 1, "Next Session (Prep)", text_color=#CBD5E1, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 1, nextVerdictShort, text_color=nextVerdictColor, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 2, "Next 1σ Forecast", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 2, "±" + str.tostring(nextExpPts, "#.##") + " pts (" + str.tostring(nextAnnVol, "#.##") + "%)", text_color=#60A5FA, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 3, "Active 1σ Move", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 3, "±" + str.tostring(expPts, "#.##") + " pts (±" + str.tostring(dailySigma * 100.0, "#.##") + "%)", text_color=#F8FAFC, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 4, "Annualized Vol", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 4, str.tostring(annVol, "#.##") + "% (Min " + str.tostring(minTradeVolPct, "#.#") + "%)", text_color=annVol >= minTradeVolPct ? #60A5FA : #94A3B8, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 5, "Momentum (ADX)", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 5, str.tostring(adxVal, "#.#") + (adxVal >= minAdx ? " · Directional" : " · Chop"), text_color=adxVal >= minAdx ? #10B981 : #F59E0B, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 6, "Vol Regime (Z)", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 6, (volZ >= 0 ? "+" : "") + str.tostring(volZ, "#.##") + (volExp ? " · Expanding" : " · Cooling"), text_color=#E2E8F0, text_size=size.small, text_halign=text.align_right)
+    table.cell(dash, 0, 7, "GARCH(1,1) α+β", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 1, 7, str.tostring(persistence, "#.###"), text_color=persistence < 1.0 ? #94A3B8 : #EF4444, text_size=size.small, text_halign=text.align_right)
+
+// ─── TradingView Alerts ───────────────────────────────────────────────────────
+alertcondition(isTradeDay and not isTradeDay[1], title="ES Trade Day Qualified (GO)", message="{{ticker}}: GARCH(1,1) + ADX qualified a high-momentum volatile session. Check dashboard for expected ES point range.")
+alertcondition(isNoTradeDay and not isNoTradeDay[1], title="ES Stand Down (No-Trade Day)", message="{{ticker}}: GARCH(1,1) volatility dropped below threshold — low-range chop expected.")
+alertcondition(ta.crossover(close, upper1), title="ES +1σ GARCH Expected Move Hit", message="{{ticker}}: Price crossed above GARCH(1,1) +1σ expected move level.")
+alertcondition(ta.crossunder(close, lower1), title="ES -1σ GARCH Expected Move Hit", message="{{ticker}}: Price crossed below GARCH(1,1) -1σ expected move level.")
