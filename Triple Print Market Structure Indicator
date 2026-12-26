@@ -1,0 +1,479 @@
+//@version=6
+// Triple Print Market Structure (Standalone TradingView Indicator)
+// Rules: Valid Candle (Body > Longest Wick) | 3-Candle Continuation | 1-Candle Reversal
+// Zones: High-to-Low of defining valid candle | 1st-Sweep Zone Enlargement | Continuous-Wick Acceptance
+indicator("Triple Print Market Structure", shorttitle="Triple Print MS", overlay=true, max_boxes_count=100, max_lines_count=100, max_labels_count=100)
+
+// ─── 1. Structural Rules ──────────────────────────────────────────────────────
+grpRules = "Triple Print Rules"
+contReq = input.int(3, "Valid Candles for Continuation", minval=1, maxval=10, group=grpRules)
+rangingBars = input.int(12, "Bars Inside Range for Ranging Regime", minval=4, maxval=100, group=grpRules)
+extendRight = input.int(14, "Extend Active A / P Zones Right (Bars)", minval=2, maxval=100, group=grpRules)
+
+// ─── 2. Visual Options ────────────────────────────────────────────────────────
+grpVis = "Visuals & Dashboard"
+showAccLine = input.bool(true, "Show Continuation Acceptance Level Line", group=grpVis)
+showValidDots = input.bool(false, "Mark Valid Candles (Body > Longest Wick)", group=grpVis)
+showGhostZones = input.bool(true, "Show Archived Historical Zones", group=grpVis)
+showDashboard = input.bool(true, "Show Structure Status Table", group=grpVis)
+tablePosOpt = input.string("Bottom Right", "Dashboard Table Position", options=["Bottom Right", "Middle Right", "Top Right", "Bottom Left"], group=grpVis)
+
+grpCol = "Zone Colors"
+colDemandA = input.color(color.new(#10B981, 78), "Actual (A) Demand Fill", group=grpCol)
+colDemandP = input.color(color.new(#059669, 86), "Peripheral (P) Demand Fill", group=grpCol)
+colSupplyA = input.color(color.new(#EF4444, 78), "Actual (A) Supply Fill", group=grpCol)
+colSupplyP = input.color(color.new(#DC2626, 86), "Peripheral (P) Supply Fill", group=grpCol)
+colAccLine = input.color(color.new(#2563EB, 15), "Acceptance Level Line", group=grpCol)
+
+// ─── 3. Valid Candle Definition & Rolling Bar Buffer (Zero max_bars_back Risk) ─
+bodySize = math.abs(close - open)
+upperWick = high - math.max(open, close)
+lowerWick = math.min(open, close) - low
+longestWick = math.max(upperWick, lowerWick)
+isValidCandle = bodySize > (longestWick + 1e-7)
+isValidRed = isValidCandle and close < open
+isValidGreen = isValidCandle and close > open
+
+plotshape(showValidDots and isValidGreen, "Valid Green Candle", shape.circle, location.belowbar, color.new(#10B981, 30), size=size.tiny)
+plotshape(showValidDots and isValidRed, "Valid Red Candle", shape.circle, location.abovebar, color.new(#EF4444, 30), size=size.tiny)
+
+// Rolling 500-bar arrays eliminate dynamic [offset] series buffer errors on all timeframes
+var array<int> arrBar = array.new<int>()
+var array<float> arrHigh = array.new<float>()
+var array<float> arrLow = array.new<float>()
+var array<bool> arrValRed = array.new<bool>()
+var array<bool> arrValGrn = array.new<bool>()
+
+array.push(arrBar, bar_index)
+array.push(arrHigh, high)
+array.push(arrLow, low)
+array.push(arrValRed, isValidRed)
+array.push(arrValGrn, isValidGreen)
+if array.size(arrBar) > 500
+    array.shift(arrBar)
+    array.shift(arrHigh)
+    array.shift(arrLow)
+    array.shift(arrValRed)
+    array.shift(arrValGrn)
+
+// ─── 4. Active Structure State (Actual A, Peripheral P, P+A) ──────────────────
+var bool hasA = false
+var int aDir = 0
+var float aTop = na
+var float aBot = na
+var int aOrigBar = na
+var bool aSwept = false
+
+var bool hasP = false
+var int pDir = 0
+var float pTop = na
+var float pBot = na
+var int pOrigBar = na
+var bool pSwept = false
+
+var bool isMergedPA = false
+var float contLevel = na
+var int rangeStartBar = 0
+var int lastBreakBar = 0
+
+var float initHigh = high
+var int initHighBar = 0
+var float initLow = low
+var int initLowBar = 0
+
+bool evContLong = false
+bool evContShort = false
+bool evRevLong = false
+bool evRevShort = false
+bool evOpenLong = false
+bool evOpenShort = false
+
+f_archiveZone(bool enabled, int zDir, int zLeft, float zTop, float zBot, int zRight) =>
+    if enabled and not na(zLeft) and not na(zTop) and not na(zBot) and (bar_index - zLeft) < 2000
+        color gFill = zDir == 1 ? color.new(#10B981, 93) : color.new(#EF4444, 93)
+        color gBord = zDir == 1 ? color.new(#059669, 75) : color.new(#DC2626, 75)
+        box.new(zLeft, zTop, zRight, zBot, bgcolor=gFill, border_color=gBord, border_style=line.style_dotted)
+
+// Scans bars strictly before current bar (b >= startBar and b < bar_index) using rolling arrays
+f_scanContinuation(int startBar, int dir, bool includeCurrent) =>
+    int sz = array.size(arrBar)
+    int lastIdx = includeCurrent ? sz - 1 : sz - 2
+    int cnt = 0
+    int bestBar = na
+    float bestTop = na
+    float bestBot = na
+    float bestExt = na
+    if lastIdx >= 0
+        for i = lastIdx to 0
+            int bIdx = array.get(arrBar, i)
+            if bIdx < startBar
+                break
+            bool match = dir == 1 ? array.get(arrValRed, i) : array.get(arrValGrn, i)
+            if match
+                cnt += 1
+                float hVal = array.get(arrHigh, i)
+                float lVal = array.get(arrLow, i)
+                if dir == 1
+                    if na(bestExt) or lVal < bestExt
+                        bestExt := lVal
+                        bestBar := bIdx
+                        bestTop := hVal
+                        bestBot := lVal
+                else
+                    if na(bestExt) or hVal > bestExt
+                        bestExt := hVal
+                        bestBar := bIdx
+                        bestTop := hVal
+                        bestBot := lVal
+    [cnt, bestBar, bestTop, bestBot]
+
+// Finds the closest valid opposite-color candle behind the breakout bar for a 1-candle Reversal
+f_findReversalCandle(int newDir) =>
+    int sz = array.size(arrBar)
+    int rBar = sz >= 2 ? array.get(arrBar, sz - 2) : bar_index
+    float rTop = sz >= 2 ? array.get(arrHigh, sz - 2) : high
+    float rBot = sz >= 2 ? array.get(arrLow, sz - 2) : low
+    if sz >= 2
+        for i = sz - 2 to 0
+            bool match = newDir == 1 ? array.get(arrValRed, i) : array.get(arrValGrn, i)
+            if match
+                rBar := array.get(arrBar, i)
+                rTop := array.get(arrHigh, i)
+                rBot := array.get(arrLow, i)
+                break
+    [rBar, rTop, rBot]
+
+// ─── 5. Bar-by-Bar Triple Print State Machine ─────────────────────────────────
+if not hasA
+    if bar_index > 0
+        if close > initHigh
+            [cLong, bBarL, bTopL, bBotL] = f_scanContinuation(initHighBar, 1, false)
+            if cLong >= contReq and not na(bBarL)
+                hasA := true
+                aDir := 1
+                aTop := bTopL
+                aBot := bBotL
+                aOrigBar := bBarL
+                aSwept := false
+                hasP := true
+                pDir := aDir
+                pTop := aTop
+                pBot := aBot
+                pOrigBar := aOrigBar
+                pSwept := false
+                isMergedPA := true
+                contLevel := high
+                rangeStartBar := bar_index
+                lastBreakBar := bar_index
+            else
+                initHigh := high
+                initHighBar := bar_index
+        else if high > initHigh
+            initHigh := high
+        if not hasA and close < initLow
+            [cShort, bBarS, bTopS, bBotS] = f_scanContinuation(initLowBar, -1, false)
+            if cShort >= contReq and not na(bBarS)
+                hasA := true
+                aDir := -1
+                aTop := bTopS
+                aBot := bBotS
+                aOrigBar := bBarS
+                aSwept := false
+                hasP := true
+                pDir := aDir
+                pTop := aTop
+                pBot := aBot
+                pOrigBar := aOrigBar
+                pSwept := false
+                isMergedPA := true
+                contLevel := low
+                rangeStartBar := bar_index
+                lastBreakBar := bar_index
+            else
+                initLow := low
+                initLowBar := bar_index
+        else if not hasA and low < initLow
+            initLow := low
+else
+    bool handled = false
+
+    // 5a. First-Sweep Zone Enlargement Rule (ONLY on 1st sweep without body close)
+    if not aSwept
+        if aDir == 1 and low < aBot and close >= aBot
+            aBot := low
+            aSwept := true
+            if isMergedPA
+                pBot := low
+                pSwept := true
+        else if aDir == -1 and high > aTop and close <= aTop
+            aTop := high
+            aSwept := true
+            if isMergedPA
+                pTop := high
+                pSwept := true
+    if hasP and not isMergedPA and not pSwept
+        if pDir == 1 and low < pBot and close >= pBot
+            pBot := low
+            pSwept := true
+        else if pDir == -1 and high > pTop and close <= pTop
+            pTop := high
+            pSwept := true
+
+    bool aBroken = aDir == 1 ? close < aBot : close > aTop
+    bool pBroken = hasP and not isMergedPA and (pDir == 1 ? close < pBot : close > pTop)
+
+    // 5b. Reversal of merged P+A
+    if isMergedPA and aBroken
+        f_archiveZone(showGhostZones, aDir, aOrigBar, aTop, aBot, bar_index)
+        int newDir = -aDir
+        [rBar, rTop, rBot] = f_findReversalCandle(newDir)
+        aDir := newDir
+        aTop := rTop
+        aBot := rBot
+        aOrigBar := rBar
+        aSwept := false
+        pDir := aDir
+        pTop := aTop
+        pBot := aBot
+        pOrigBar := aOrigBar
+        pSwept := false
+        isMergedPA := true
+        contLevel := newDir == 1 ? high : low
+        rangeStartBar := bar_index
+        lastBreakBar := bar_index
+        handled := true
+        evRevLong := newDir == 1
+        evRevShort := newDir == -1
+        evOpenLong := newDir == 1
+        evOpenShort := newDir == -1
+
+    // 5c. Reversal of Peripheral P (opens the market in the new direction)
+    if not handled and pBroken
+        f_archiveZone(showGhostZones, pDir, pOrigBar, pTop, pBot, bar_index)
+        int newDir = -pDir
+        [rBar, rTop, rBot] = f_findReversalCandle(newDir)
+        if aDir == newDir
+            pDir := aDir
+            pTop := aTop
+            pBot := aBot
+            pOrigBar := aOrigBar
+            pSwept := aSwept
+            aDir := newDir
+            aTop := rTop
+            aBot := rBot
+            aOrigBar := rBar
+            aSwept := false
+            isMergedPA := aOrigBar == pOrigBar
+        else
+            f_archiveZone(showGhostZones, aDir, aOrigBar, aTop, aBot, bar_index)
+            aDir := newDir
+            aTop := rTop
+            aBot := rBot
+            aOrigBar := rBar
+            aSwept := false
+            pDir := aDir
+            pTop := aTop
+            pBot := aBot
+            pOrigBar := aOrigBar
+            pSwept := false
+            isMergedPA := true
+        contLevel := newDir == 1 ? high : low
+        rangeStartBar := bar_index
+        lastBreakBar := bar_index
+        handled := true
+        evRevLong := newDir == 1
+        evRevShort := newDir == -1
+        evOpenLong := newDir == 1
+        evOpenShort := newDir == -1
+
+    // 5d. Reversal of Actual A (P remains intact)
+    if not handled and not isMergedPA and aBroken
+        f_archiveZone(showGhostZones, aDir, aOrigBar, aTop, aBot, bar_index)
+        int newDir = -aDir
+        [rBar, rTop, rBot] = f_findReversalCandle(newDir)
+        aDir := newDir
+        aTop := rTop
+        aBot := rBot
+        aOrigBar := rBar
+        aSwept := false
+        if hasP and pDir == aDir and aOrigBar == pOrigBar
+            isMergedPA := true
+        contLevel := newDir == 1 ? high : low
+        rangeStartBar := bar_index
+        lastBreakBar := bar_index
+        handled := true
+        evRevLong := newDir == 1
+        evRevShort := newDir == -1
+
+    // 5e. Continuation Breakout (Requires >= contReq Valid Opposite Candles; Every Wick Shifts Acceptance)
+    if not handled and not na(contLevel)
+        if aDir == 1
+            if close > contLevel
+                [cntL, bBarL, bTopL, bBotL] = f_scanContinuation(rangeStartBar, 1, false)
+                if cntL >= contReq and not na(bBarL)
+                    bool sameOrig = bBarL == aOrigBar
+                    if isMergedPA
+                        if not sameOrig
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            aTop := bTopL
+                            aBot := bBotL
+                            aOrigBar := bBarL
+                            aSwept := false
+                            isMergedPA := false
+                    else if hasP and pDir == 1
+                        f_archiveZone(showGhostZones, pDir, pOrigBar, pTop, pBot, bar_index)
+                        if sameOrig
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            isMergedPA := true
+                        else
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            aTop := bTopL
+                            aBot := bBotL
+                            aOrigBar := bBarL
+                            aSwept := false
+                    else
+                        if not sameOrig
+                            f_archiveZone(showGhostZones, aDir, aOrigBar, aTop, aBot, bar_index)
+                            aTop := bTopL
+                            aBot := bBotL
+                            aOrigBar := bBarL
+                            aSwept := false
+                    lastBreakBar := bar_index
+                    evContLong := true
+                contLevel := high
+                rangeStartBar := bar_index
+            else if high > contLevel
+                contLevel := high
+        else
+            if close < contLevel
+                [cntS, bBarS, bTopS, bBotS] = f_scanContinuation(rangeStartBar, -1, false)
+                if cntS >= contReq and not na(bBarS)
+                    bool sameOrig = bBarS == aOrigBar
+                    if isMergedPA
+                        if not sameOrig
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            aTop := bTopS
+                            aBot := bBotS
+                            aOrigBar := bBarS
+                            aSwept := false
+                            isMergedPA := false
+                    else if hasP and pDir == -1
+                        f_archiveZone(showGhostZones, pDir, pOrigBar, pTop, pBot, bar_index)
+                        if sameOrig
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            isMergedPA := true
+                        else
+                            pDir := aDir
+                            pTop := aTop
+                            pBot := aBot
+                            pOrigBar := aOrigBar
+                            pSwept := aSwept
+                            aTop := bTopS
+                            aBot := bBotS
+                            aOrigBar := bBarS
+                            aSwept := false
+                    else
+                        if not sameOrig
+                            f_archiveZone(showGhostZones, aDir, aOrigBar, aTop, aBot, bar_index)
+                            aTop := bTopS
+                            aBot := bBotS
+                            aOrigBar := bBarS
+                            aSwept := false
+                    lastBreakBar := bar_index
+                    evContShort := true
+                contLevel := low
+                rangeStartBar := bar_index
+            else if low < contLevel
+                contLevel := low
+
+// ─── 6. Render Active A / P Zones, Acceptance Line & Status Table ─────────────
+var box boxA = na
+var box boxP = na
+var line lineAcc = na
+var label lblAcc = na
+
+int livePullbackCnt = 0
+if hasA and barstate.islast
+    [curCnt, uBar, uTop, uBot] = f_scanContinuation(rangeStartBar, aDir, true)
+    livePullbackCnt := curCnt
+
+    box.delete(boxA)
+    box.delete(boxP)
+    line.delete(lineAcc)
+    label.delete(lblAcc)
+
+    int rightEdge = bar_index + extendRight
+    int safeLeftA = math.max(aOrigBar, bar_index - 2000)
+    string tagA = isMergedPA ? "P+A" : "A"
+    string txtA = tagA + (aDir == 1 ? " Demand" : " Supply") + (aSwept ? " (1st Sweep)" : "")
+    color fillA = aDir == 1 ? colDemandA : colSupplyA
+    color bordA = aDir == 1 ? color.new(#059669, 0) : color.new(#DC2626, 0)
+    color txtColA = aDir == 1 ? #065F46 : #991B1B
+    boxA := box.new(safeLeftA, aTop, rightEdge, aBot, bgcolor=fillA, border_color=bordA, border_width=2, text=txtA, text_color=txtColA, text_size=size.small, text_halign=text.align_right, text_valign=text.align_center)
+
+    if hasP and not isMergedPA and not na(pOrigBar)
+        int safeLeftP = math.max(pOrigBar, bar_index - 2000)
+        string txtP = "P" + (pDir == 1 ? " Demand" : " Supply") + (pSwept ? " (1st Sweep)" : "")
+        color fillP = pDir == 1 ? colDemandP : colSupplyP
+        color bordP = pDir == 1 ? color.new(#059669, 25) : color.new(#DC2626, 25)
+        color txtColP = pDir == 1 ? #065F46 : #991B1B
+        boxP := box.new(safeLeftP, pTop, rightEdge, pBot, bgcolor=fillP, border_color=bordP, border_width=1, border_style=line.style_dashed, text=txtP, text_color=txtColP, text_size=size.small, text_halign=text.align_right, text_valign=text.align_center)
+
+    if showAccLine and not na(contLevel)
+        int safeStart = math.max(rangeStartBar, bar_index - 2000)
+        lineAcc := line.new(safeStart, contLevel, rightEdge, contLevel, color=colAccLine, width=1, style=line.style_dashed)
+        string accTxt = (aDir == 1 ? "Long Accept > " : "Short Accept < ") + str.tostring(contLevel, format.mintick) + " (" + str.tostring(livePullbackCnt) + "/" + str.tostring(contReq) + ")"
+        lblAcc := label.new(rightEdge, contLevel, accTxt, style=label.style_label_left, color=color.new(#1D4ED8, 10), textcolor=#FFFFFF, size=size.small)
+
+// ─── 7. Triple Print Structure Dashboard ──────────────────────────────────────
+tblPos = tablePosOpt == "Bottom Right" ? position.bottom_right : tablePosOpt == "Middle Right" ? position.middle_right : tablePosOpt == "Bottom Left" ? position.bottom_left : position.top_right
+var table dash = table.new(tblPos, 2, 6, bgcolor=color.new(#0B0F17, 10), border_color=color.new(#263144, 25), border_width=1)
+if barstate.islast and showDashboard
+    if hasA
+        int barsInside = bar_index - lastBreakBar
+        bool isRanging = barsInside >= rangingBars
+        string biasTxt = isRanging ? ("RANGING (" + str.tostring(barsInside) + " bars)") : (isMergedPA or pDir == aDir) ? (aDir == 1 ? "OPEN LONG" : "OPEN SHORT") : (aDir == 1 ? "LONG → P SUPPLY" : "SHORT → P DEMAND")
+        color biasCol = isRanging ? #F59E0B : (aDir == 1 ? #10B981 : #EF4444)
+        table.cell(dash, 0, 0, "Market Bias", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 0, biasTxt, text_color=biasCol, text_size=size.small, text_halign=text.align_right)
+        table.cell(dash, 0, 1, isMergedPA ? "P+A Zone" : "Actual (A)", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 1, str.tostring(aBot, format.mintick) + " – " + str.tostring(aTop, format.mintick) + (aSwept ? " · Swept" : ""), text_color=aDir == 1 ? #10B981 : #EF4444, text_size=size.small, text_halign=text.align_right)
+        table.cell(dash, 0, 2, "Peripheral (P)", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 2, isMergedPA ? "Merged with A (P+A)" : (str.tostring(pBot, format.mintick) + " – " + str.tostring(pTop, format.mintick) + (pSwept ? " · Swept" : "")), text_color=isMergedPA ? #94A3B8 : (pDir == 1 ? #10B981 : #EF4444), text_size=size.small, text_halign=text.align_right)
+        table.cell(dash, 0, 3, "Cont. Accept", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 3, (aDir == 1 ? "> " : "< ") + str.tostring(contLevel, format.mintick), text_color=#60A5FA, text_size=size.small, text_halign=text.align_right)
+        table.cell(dash, 0, 4, "Pullback Prints", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 4, str.tostring(livePullbackCnt) + " / " + str.tostring(contReq) + (aDir == 1 ? " valid red" : " valid green"), text_color=livePullbackCnt >= contReq ? #10B981 : #CBD5E1, text_size=size.small, text_halign=text.align_right)
+        table.cell(dash, 0, 5, "Regime", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 5, isRanging ? "Mean-Reversion / Wait" : "Trending Structure", text_color=isRanging ? #F59E0B : #E2E8F0, text_size=size.small, text_halign=text.align_right)
+    else
+        table.cell(dash, 0, 0, "Triple Print MS", text_color=#94A3B8, text_size=size.small, text_halign=text.align_left)
+        table.cell(dash, 1, 0, "Waiting for 1st Break", text_color=#F59E0B, text_size=size.small, text_halign=text.align_right)
+
+// ─── 8. TradingView Alerts ────────────────────────────────────────────────────
+alertcondition(evContLong, title="Triple Print: Bullish Continuation (New A Demand)", message="{{ticker}} ({{interval}}): Bullish continuation accepted with 3+ valid red pullback candles — new A Demand zone created.")
+alertcondition(evContShort, title="Triple Print: Bearish Continuation (New A Supply)", message="{{ticker}} ({{interval}}): Bearish continuation accepted with 3+ valid green pullback candles — new A Supply zone created.")
+alertcondition(evRevLong, title="Triple Print: Bullish Reversal (1-Candle Break)", message="{{ticker}} ({{interval}}): Opposing Supply zone broken — new bullish A Demand zone created.")
+alertcondition(evRevShort, title="Triple Print: Bearish Reversal (1-Candle Break)", message="{{ticker}} ({{interval}}): Opposing Demand zone broken — new bearish A Supply zone created.")
+alertcondition(evOpenLong, title="Triple Print: Open Long Market Confirmed", message="{{ticker}} ({{interval}}): Peripheral Supply broken — market is now in an Open Long trend.")
+alertcondition(evOpenShort, title="Triple Print: Open Short Market Confirmed", message="{{ticker}} ({{interval}}): Peripheral Demand broken — market is now in an Open Short trend.")
